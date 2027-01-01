@@ -1,0 +1,1707 @@
+#!/usr/bin/php
+<?php
+/**
+ * fog-nfsondemand: the root helper of the "NFS On Demand" plugin for FOG.
+ *
+ * FOG shares its images over NFS, and by default every export is open to
+ * everyone. This helper keeps the exports closed and opens them only for the
+ * IP address of a computer that is running an imaging task: read-only for a
+ * deploy, read-write for a capture. When the task ends, it closes them again.
+ *
+ * It is the only part of the plugin that changes NFS exports:
+ *  - the FOG web server calls "web ..." commands through sudo (the sudoers
+ *    rule allows nothing else),
+ *  - a systemd timer runs "cleanup" every 30 seconds.
+ *
+ * Everything the web side asks for is checked again here: against the FOG
+ * database (is there such a task, is it running, did it boot from this IP)
+ * and against /etc/fog-nfsondemand/limits.conf, which only root can change.
+ * Settings made in the FOG web UI can never go beyond those limits.
+ *
+ * Exit codes: 0 done (or nothing to do), 1 failed, 2 refused, 64 bad usage.
+ *
+ * License: GPL-3.0-or-later. https://github.com/vlapri/fog-plugin-nfsondemand
+ */
+declare(strict_types=1);
+
+const VERSION = '1.0.0';
+const ETC_DIR = '/etc/fog-nfsondemand';
+const LIMITS_FILE = ETC_DIR . '/limits.conf';
+const KEY_DIR = ETC_DIR . '/keys';
+const KNOWN_DIR = ETC_DIR . '/known_hosts';
+const STATE_DIR = '/var/lib/fog-nfsondemand';
+const STATE_FILE = STATE_DIR . '/state.json';
+const LOCK_FILE = STATE_DIR . '/lock';
+const LOG_DIR = '/var/log/fog-nfsondemand';
+const LOG_FILE = LOG_DIR . '/events.log';
+const FOG_SETTINGS = '/opt/fog/.fogsettings';
+const FOG_WEB_CONFIG = '/var/www/fog/commons/config.class.php';
+const SSH = '/usr/bin/ssh';
+const SSH_KEYGEN = '/usr/bin/ssh-keygen';
+const SSH_KEYSCAN = '/usr/bin/ssh-keyscan';
+/** Task states that are still running: queued, checked in, in progress. */
+const ACTIVE_TASK_STATES = [1, 2, 3];
+/** Seconds between checks of an SSH target that has no open rules. */
+/** Export options a target may use. "ro" and "rw" are set by the helper. */
+const OPTION_PATTERNS = [
+    'sync', 'async', 'wdelay', 'no_wdelay', 'hide', 'nohide', 'crossmnt',
+    'subtree_check', 'no_subtree_check', 'secure', 'insecure',
+    'secure_locks', 'insecure_locks', 'auth_nlm', 'no_auth_nlm',
+    'root_squash', 'all_squash', 'no_all_squash', 'no_root_squash',
+    'anonuid=\d{1,10}', 'anongid=\d{1,10}',
+    'fsid=(\d{1,10}|root|[0-9a-fA-F-]{8,36})',
+    'sec=(sys|krb5|krb5i|krb5p)(:(sys|krb5|krb5i|krb5p))*',
+];
+
+// ---------------------------------------------------------------------------
+// Small utilities
+
+final class Refused extends RuntimeException
+{
+    public function __construct(string $message, public readonly string $reason = 'refused')
+    {
+        parent::__construct($message);
+    }
+}
+
+function out(string $line): void
+{
+    fwrite(STDOUT, $line . "\n");
+}
+
+function outJson(array $data): void
+{
+    fwrite(STDOUT, json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+}
+
+/** Appends one event to the event log (JSON lines). The web UI shows it translated. */
+function event(string $ev, array $data = []): void
+{
+    $line = json_encode(
+        ['ts' => date('c'), 'ev' => $ev] + $data,
+        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+    );
+    if (!is_dir(LOG_DIR)) {
+        @mkdir(LOG_DIR, 0750, true);
+    }
+    $new = !is_file(LOG_FILE);
+    @file_put_contents(LOG_FILE, $line . "\n", FILE_APPEND | LOCK_EX);
+    if ($new) {
+        @chmod(LOG_FILE, 0640);
+        @chgrp(LOG_FILE, webGroup());
+    }
+}
+
+function validIpv4(string $ip): bool
+{
+    return false !== filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4);
+}
+
+/**
+ * Parses "a.b.c.d/nn" or a single address into [network, prefix] or null.
+ * The network address must not have host bits set.
+ */
+function parseCidr(string $cidr): ?array
+{
+    $cidr = trim($cidr);
+    if (!preg_match('~^(\d{1,3}(?:\.\d{1,3}){3})(?:/(\d{1,2}))?$~', $cidr, $m)) {
+        return null;
+    }
+    if (!validIpv4($m[1])) {
+        return null;
+    }
+    $prefix = isset($m[2]) ? (int)$m[2] : 32;
+    if ($prefix < 0 || $prefix > 32) {
+        return null;
+    }
+    $net = ip2long($m[1]);
+    $mask = $prefix === 0 ? 0 : (~0 << (32 - $prefix)) & 0xFFFFFFFF;
+    if (($net & $mask) !== $net) {
+        return null;
+    }
+    return [$net, $prefix];
+}
+
+function ipInCidr(string $ip, string $cidr): bool
+{
+    $c = parseCidr($cidr);
+    if ($c === null || !validIpv4($ip)) {
+        return false;
+    }
+    [$net, $prefix] = $c;
+    $mask = $prefix === 0 ? 0 : (~0 << (32 - $prefix)) & 0xFFFFFFFF;
+    return (ip2long($ip) & $mask) === $net;
+}
+
+/** Is network (or address) $inner completely inside network $outer? */
+function cidrWithin(string $inner, string $outer): bool
+{
+    $i = parseCidr($inner);
+    $o = parseCidr($outer);
+    if ($i === null || $o === null || $i[1] < $o[1]) {
+        return false;
+    }
+    return ipInCidr(long2ip($i[0]), $outer);
+}
+
+function cidrWithinAny(string $inner, array $outers): bool
+{
+    foreach ($outers as $o) {
+        if (cidrWithin($inner, (string)$o)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function normalPath(string $path): string
+{
+    $path = trim($path);
+    return $path === '/' ? '/' : rtrim($path, '/');
+}
+
+function validPath(string $path): bool
+{
+    return (bool)preg_match('~^/[A-Za-z0-9._/@+-]*$~', $path) && !str_contains($path, '..');
+}
+
+/**
+ * Checks export options against OPTION_PATTERNS and the limits. Drops "ro"
+ * and "rw" (the helper sets them) and returns the clean option list.
+ */
+function cleanOptions(string $options, array $limits): string
+{
+    $clean = [];
+    foreach (array_filter(array_map('trim', explode(',', $options)), 'strlen') as $o) {
+        if ($o === 'ro' || $o === 'rw') {
+            continue;
+        }
+        $ok = false;
+        foreach (OPTION_PATTERNS as $p) {
+            if (preg_match('~^(' . $p . ')$~', $o)) {
+                $ok = true;
+                break;
+            }
+        }
+        if (!$ok) {
+            throw new Refused("export option \"$o\" is not allowed", 'option_not_allowed');
+        }
+        if ($o === 'no_root_squash' && !$limits['allow_no_root_squash']) {
+            throw new Refused(
+                'export option no_root_squash is not allowed by ' . LIMITS_FILE,
+                'option_not_allowed'
+            );
+        }
+        $clean[] = $o;
+    }
+    return implode(',', array_unique($clean));
+}
+
+/** The NFS access a task type needs, from its kernel arguments: ro, rw or null. */
+function accessForKernelArgs(string $kernelArgs): ?string
+{
+    $a = ' ' . $kernelArgs . ' ';
+    if (preg_match('/\s(type=up|mode=photorec)\s/', $a)) {
+        return 'rw';
+    }
+    if (preg_match('/\s(type=down|mode=perftest)\s/', $a)) {
+        return 'ro';
+    }
+    return null;
+}
+
+/**
+ * Parses "exportfs -v" output. The client is on the same line as the path or,
+ * for a long path, on the next indented line.
+ *
+ * @return list<array{path:string,client:string,options:string}>
+ */
+function parseExports(string $text): array
+{
+    $result = [];
+    $path = null;
+    foreach (preg_split('/\R/', $text) as $line) {
+        if ($line === '') {
+            continue;
+        }
+        if (preg_match('~^(/\S*)(.*)$~', $line, $m)) {
+            $path = normalPath($m[1]);
+            $rest = $m[2];
+        } elseif ($path !== null && preg_match('~^\s+(.*)$~', $line, $m)) {
+            $rest = $m[1];
+        } else {
+            continue;
+        }
+        if (preg_match_all('~(\S+?)\(([^)]*)\)~', $rest, $mm, PREG_SET_ORDER)) {
+            foreach ($mm as $c) {
+                $result[] = ['path' => $path, 'client' => $c[1], 'options' => $c[2]];
+            }
+        }
+    }
+    return $result;
+}
+
+function accessOfOptions(string $options): string
+{
+    return preg_match('/(^|,)rw(,|$)/', $options) ? 'rw' : 'ro';
+}
+
+/**
+ * How wide an export client is: "everyone", "wide" (a network, a wildcard or
+ * a host name) or "host" (one address).
+ */
+function clientWidth(string $client): string
+{
+    if (in_array($client, ['<world>', '*', '0.0.0.0/0', '::/0'], true)) {
+        return 'everyone';
+    }
+    if (validIpv4($client)) {
+        return 'host';
+    }
+    $c = parseCidr($client);
+    if ($c !== null && $c[1] === 32) {
+        return 'host';
+    }
+    return 'wide';
+}
+
+function sanitizeBy(string $by): string
+{
+    $by = preg_replace('/[^\p{L}\p{N}._@ -]/u', '', $by) ?? '';
+    return mb_substr(trim($by), 0, 64) ?: 'unknown';
+}
+
+function intArg(array $argv, int $i, string $name): int
+{
+    $v = $argv[$i] ?? '';
+    if (!preg_match('/^\d{1,10}$/', $v)) {
+        throw new InvalidArgumentException("$name must be a number");
+    }
+    return (int)$v;
+}
+
+/**
+ * Runs a program without a shell, with a time limit.
+ *
+ * @return array{0:int,1:string,2:string} exit code, stdout, stderr
+ */
+function run(array $cmd, int $timeout = 15, ?string $stdin = null): array
+{
+    $spec = [
+        0 => $stdin === null ? ['file', '/dev/null', 'r'] : ['pipe', 'r'],
+        1 => ['pipe', 'w'],
+        2 => ['pipe', 'w'],
+    ];
+    $p = @proc_open($cmd, $spec, $pipes);
+    if (!is_resource($p)) {
+        return [127, '', 'cannot start ' . $cmd[0]];
+    }
+    if ($stdin !== null) {
+        fwrite($pipes[0], $stdin);
+        fclose($pipes[0]);
+    }
+    stream_set_blocking($pipes[1], false);
+    stream_set_blocking($pipes[2], false);
+    $stdout = $stderr = '';
+    $end = microtime(true) + $timeout;
+    while (true) {
+        $read = [];
+        foreach ([1, 2] as $i) {
+            if (!feof($pipes[$i])) {
+                $read[] = $pipes[$i];
+            }
+        }
+        if (!$read) {
+            break;
+        }
+        $left = $end - microtime(true);
+        if ($left <= 0) {
+            proc_terminate($p, 9);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            proc_close($p);
+            return [124, $stdout, trim($stderr . "\ntimed out after $timeout s")];
+        }
+        $w = $e = null;
+        if (@stream_select($read, $w, $e, (int)$left, 200000) === false) {
+            break;
+        }
+        foreach ($read as $r) {
+            $data = (string)fread($r, 65536);
+            if ($r === $pipes[1]) {
+                $stdout .= $data;
+            } else {
+                $stderr .= $data;
+            }
+        }
+    }
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $code = proc_close($p);
+    return [$code, $stdout, trim($stderr)];
+}
+
+// ---------------------------------------------------------------------------
+// Limits (root-only file), FOG database, plugin settings and targets
+
+function limits(): array
+{
+    static $limits = null;
+    if ($limits !== null) {
+        return $limits;
+    }
+    if (!is_file(LIMITS_FILE)) {
+        throw new RuntimeException(LIMITS_FILE . ' is missing: run the installer (server/install.sh)');
+    }
+    $st = stat(LIMITS_FILE);
+    if ($st['uid'] !== 0 || ($st['mode'] & 0022)) {
+        throw new RuntimeException(LIMITS_FILE . ' must belong to root and must not be writable by others');
+    }
+    $ini = parse_ini_file(LIMITS_FILE, false, INI_SCANNER_RAW);
+    if (!is_array($ini)) {
+        throw new RuntimeException(LIMITS_FILE . ' cannot be parsed');
+    }
+    $list = fn(string $k): array => array_values(array_filter(array_map(
+        'trim',
+        (array)($ini[$k] ?? [])
+    ), 'strlen'));
+    $bool = fn(string $k, bool $d): bool => isset($ini[$k])
+        ? in_array(strtolower((string)$ini[$k]), ['1', 'yes', 'true', 'on'], true)
+        : $d;
+    $limits = [
+        'web_user' => (string)($ini['web_user'] ?? 'www-data'),
+        'ro_paths' => array_map('normalPath', $list('allowed_ro_path')),
+        'rw_paths' => array_map('normalPath', $list('allowed_rw_path')),
+        'networks' => $list('allowed_network'),
+        'allow_no_root_squash' => $bool('allow_no_root_squash', true),
+        'allow_manual_rw' => $bool('allow_manual_rw', false),
+        'max_manual_minutes' => max(1, (int)($ini['max_manual_minutes'] ?? 480)),
+        'max_rule_hours' => max(1, (int)($ini['max_rule_hours'] ?? 24)),
+        'local_exportfs' => (string)($ini['local_exportfs'] ?? '/usr/sbin/exportfs'),
+    ];
+    foreach ($limits['networks'] as $n) {
+        if (parseCidr($n) === null) {
+            throw new RuntimeException(LIMITS_FILE . ": allowed_network \"$n\" is not a valid IPv4 network");
+        }
+    }
+    return $limits;
+}
+
+function webGroup(): string
+{
+    try {
+        $u = limits()['web_user'];
+    } catch (Throwable) {
+        $u = 'www-data';
+    }
+    $pw = function_exists('posix_getpwnam') ? @posix_getpwnam($u) : false;
+    if ($pw) {
+        $gr = @posix_getgrgid($pw['gid']);
+        if ($gr) {
+            return $gr['name'];
+        }
+    }
+    return $u;
+}
+
+/** Database credentials: FOG's installer settings, else the web config, else root over the socket. */
+function dbCredentials(): array
+{
+    $c = ['host' => 'localhost', 'name' => 'fog', 'user' => 'root', 'pass' => ''];
+    if (is_readable(FOG_SETTINGS)) {
+        foreach (file(FOG_SETTINGS, FILE_IGNORE_NEW_LINES) as $line) {
+            if (preg_match("~^DB_(host|name|user|password)=(?:'(.*)'|\"(.*)\"|(.*))$~", $line, $m)) {
+                $v = $m[2] !== '' ? $m[2] : ($m[3] ?? '') . ($m[4] ?? '');
+                $c[$m[1] === 'password' ? 'pass' : $m[1]] = str_replace("'\\''", "'", $v);
+            }
+        }
+        if ($c['user'] !== 'root') {
+            return $c;
+        }
+    }
+    if (is_readable(FOG_WEB_CONFIG)) {
+        $src = (string)file_get_contents(FOG_WEB_CONFIG);
+        $map = ['HOST' => 'host', 'NAME' => 'name', 'USERNAME' => 'user', 'PASSWORD' => 'pass'];
+        foreach ($map as $k => $f) {
+            if (preg_match("~define\('DATABASE_$k',\s*(['\"])(.*?)\\1\)~", $src, $m)) {
+                $c[$f] = stripcslashes($m[2]);
+            }
+        }
+    }
+    return $c;
+}
+
+function db(): PDO
+{
+    static $pdo = null;
+    if ($pdo !== null) {
+        return $pdo;
+    }
+    $c = dbCredentials();
+    $opts = [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_TIMEOUT => 5,
+    ];
+    $hostPart = in_array($c['host'], ['', 'localhost'], true)
+        ? 'host=localhost'
+        : 'host=' . $c['host'];
+    try {
+        $pdo = new PDO("mysql:$hostPart;dbname={$c['name']};charset=utf8mb4", $c['user'], $c['pass'], $opts);
+    } catch (PDOException $e) {
+        // Root over the unix socket works on most MariaDB and MySQL installs.
+        $pdo = new PDO("mysql:host=localhost;dbname={$c['name']};charset=utf8mb4", 'root', '', $opts);
+    }
+    return $pdo;
+}
+
+function settings(): array
+{
+    $s = ['enabled' => '1', 'language' => 'en', 'baseline' => 'warn', 'idle_check' => '10'];
+    try {
+        foreach (db()->query('SELECT nsKey, nsValue FROM nfsondemandSettings') as $r) {
+            $s[$r['nsKey']] = (string)$r['nsValue'];
+        }
+    } catch (PDOException) {
+        // The plugin is not installed in FOG yet: defaults.
+    }
+    return $s;
+}
+
+/** All targets as stored by the web UI, keyed by id (not yet validated). */
+function targetRows(): array
+{
+    $rows = [];
+    try {
+        foreach (db()->query('SELECT * FROM nfsondemandTargets ORDER BY ntID') as $r) {
+            $rows[(int)$r['ntID']] = $r;
+        }
+    } catch (PDOException $e) {
+        // No table: the plugin is not, or no longer, installed in FOG, so
+        // there are no targets. Any other error stops the caller: otherwise a
+        // restart of the database would look as if every target was removed,
+        // and the cleanup would close the rules of running tasks.
+        if (!tableMissing($e)) {
+            throw $e;
+        }
+    }
+    return $rows;
+}
+
+/** Is the error "table does not exist"? */
+function tableMissing(PDOException $e): bool
+{
+    return ($e->errorInfo[0] ?? '') === '42S02' || (string)$e->getCode() === '42S02';
+}
+
+/**
+ * Removes the SSH key and the host key of targets that no longer exist, once
+ * no rule needs them for closing. Called only after the targets were read.
+ */
+function removeStaleKeys(array $ids, array $state): void
+{
+    $keep = array_fill_keys(array_map('intval', $ids), true);
+    foreach ($state['rules'] as $r) {
+        $keep[(int)$r['target']] = true;
+    }
+    $removed = [];
+    foreach ([KEY_DIR, KNOWN_DIR] as $dir) {
+        foreach ((array)glob("$dir/target-*") as $f) {
+            if (preg_match('~/target-(\d+)(\.pub|\.pending)?$~', (string)$f, $m)
+                && !isset($keep[(int)$m[1]]) && @unlink($f)) {
+                $removed[(int)$m[1]] = true;
+            }
+        }
+    }
+    foreach (array_keys($removed) as $id) {
+        event('key_removed', ['target' => $id]);
+    }
+}
+
+function targetRow(int $id): ?array
+{
+    return targetRows()[$id] ?? null;
+}
+
+/**
+ * Validates a stored target against the limits and returns it in a clean form.
+ * Throws Refused with the first problem found.
+ */
+function target(array $r, ?array $limits = null): array
+{
+    $limits ??= limits();
+    $id = (int)$r['ntID'];
+    $t = [
+        'id' => $id,
+        'name' => (string)$r['ntName'],
+        'type' => (string)$r['ntType'],
+        'enabled' => (int)$r['ntEnabled'] === 1,
+        'mode' => in_array($r['ntMode'], ['auto', 'closed', 'manual'], true) ? $r['ntMode'] : 'auto',
+        'image_path' => normalPath((string)$r['ntImagePath']),
+        'capture_path' => normalPath((string)$r['ntCapturePath']),
+        'networks' => array_values(array_filter(array_map('trim', preg_split('/[\s,;]+/', (string)$r['ntNetworks'])), 'strlen')),
+        'boot_ip' => (int)$r['ntBootIp'] === 1,
+        'close_delay' => max(0, min(3600, (int)$r['ntCloseDelay'])),
+        'max_hours' => max(1, min($limits['max_rule_hours'], (int)$r['ntMaxHours'] ?: 8)),
+    ];
+    if (!in_array($t['type'], ['local', 'ssh'], true)) {
+        throw new Refused("target $id: unknown type \"{$t['type']}\"", 'bad_target');
+    }
+    foreach (['image_path' => 'ro_paths', 'capture_path' => 'rw_paths'] as $k => $lk) {
+        if (!validPath($t[$k]) || !in_array($t[$k], $limits[$lk], true)) {
+            $what = $k === 'image_path' ? 'allowed_ro_path' : 'allowed_rw_path';
+            throw new Refused(
+                "target $id: path {$t[$k]} is not listed as $what in " . LIMITS_FILE,
+                'path_not_allowed'
+            );
+        }
+    }
+    $t['options_ro'] = cleanOptions((string)$r['ntOptsRo'], $limits);
+    $t['options_rw'] = cleanOptions((string)$r['ntOptsRw'], $limits);
+    if (!$t['networks']) {
+        throw new Refused("target $id: no client networks are set", 'no_networks');
+    }
+    foreach ($t['networks'] as $n) {
+        if (parseCidr($n) === null) {
+            throw new Refused("target $id: \"$n\" is not a valid IPv4 network", 'bad_network');
+        }
+        if (!cidrWithinAny($n, $limits['networks'])) {
+            throw new Refused(
+                "target $id: network $n is outside allowed_network in " . LIMITS_FILE,
+                'network_not_allowed'
+            );
+        }
+    }
+    if ($t['type'] === 'local') {
+        $t['exportfs'] = $limits['local_exportfs'];
+    } else {
+        $host = trim((string)$r['ntHost']);
+        $port = (int)$r['ntPort'] ?: 22;
+        $user = trim((string)$r['ntUser']);
+        $exportfs = trim((string)$r['ntExportfs']) ?: '/usr/sbin/exportfs';
+        if (!validIpv4($host) && !preg_match('~^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$~', $host)) {
+            throw new Refused("target $id: \"$host\" is not a valid host name or IPv4 address", 'bad_target');
+        }
+        if ($port < 1 || $port > 65535) {
+            throw new Refused("target $id: bad SSH port $port", 'bad_target');
+        }
+        if (!preg_match('~^[a-z_][a-z0-9_.-]{0,31}$~i', $user)) {
+            throw new Refused("target $id: \"$user\" is not a valid user name", 'bad_target');
+        }
+        if (!validPath($exportfs)) {
+            throw new Refused("target $id: \"$exportfs\" is not a valid path to exportfs", 'bad_target');
+        }
+        $t += [
+            'host' => $host,
+            'port' => $port,
+            'user' => $user,
+            'exportfs' => $exportfs,
+            'sudo' => (int)$r['ntSudo'] === 1,
+            'key' => KEY_DIR . "/target-$id",
+            'known_hosts' => KNOWN_DIR . "/target-$id",
+        ];
+    }
+    $t['manual'] = null;
+    if ($t['mode'] === 'manual') {
+        $scope = trim((string)$r['ntManualScope']);
+        $access = $r['ntManualAccess'] === 'rw' ? 'rw' : 'ro';
+        $until = (int)$r['ntManualUntil'];
+        if (parseCidr($scope) !== null
+            && cidrWithinAny($scope, $t['networks'])
+            && ($access === 'ro' || $limits['allow_manual_rw'])
+        ) {
+            $t['manual'] = [
+                'scope' => $scope,
+                'access' => $access,
+                'until' => min($until, time() + $limits['max_manual_minutes'] * 60),
+                'by' => sanitizeBy((string)$r['ntManualBy']),
+            ];
+        }
+    }
+    return $t;
+}
+
+/** The target that manages a FOG storage node, or null if the node is not managed. */
+function targetIdForNode(int $nodeId): ?int
+{
+    $q = db()->prepare('SELECT nnTargetID FROM nfsondemandNodes WHERE nnNodeID = ?');
+    $q->execute([$nodeId]);
+    $id = (int)$q->fetchColumn();
+    return $id > 0 ? $id : null;
+}
+
+function task(int $taskId): ?array
+{
+    $q = db()->prepare(
+        'SELECT t.taskID, t.taskStateID, t.taskTypeID, t.taskHostID, t.taskBootIP,'
+        . ' t.taskNFSMemberID, t.taskImageID, tt.ttName, tt.ttKernelArgs, h.hostName,'
+        . ' h.hostImage, i.imageName'
+        . ' FROM tasks t'
+        . ' JOIN taskTypes tt ON tt.ttID = t.taskTypeID'
+        . ' LEFT JOIN hosts h ON h.hostID = t.taskHostID'
+        . ' LEFT JOIN images i ON i.imageID = IF(t.taskImageID > 0, t.taskImageID, h.hostImage)'
+        . ' WHERE t.taskID = ?'
+    );
+    $q->execute([$taskId]);
+    $r = $q->fetch();
+    return $r ?: null;
+}
+
+function taskStates(array $ids): array
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+    if (!$ids) {
+        return [];
+    }
+    $q = db()->prepare('SELECT taskID, taskStateID FROM tasks WHERE taskID IN ('
+        . implode(',', array_fill(0, count($ids), '?')) . ')');
+    $q->execute($ids);
+    $r = [];
+    foreach ($q->fetchAll() as $row) {
+        $r[(int)$row['taskID']] = (int)$row['taskStateID'];
+    }
+    return $r;
+}
+
+/**
+ * The storage node FOS uses for a task. FOG records it in the task for an
+ * imaging task. A task without one (a Performance Test) gets the master node
+ * of the primary storage group of the host's image.
+ */
+function nodeForTask(array $task): ?int
+{
+    $id = (int)($task['taskNFSMemberID'] ?? 0);
+    if ($id > 0) {
+        return $id;
+    }
+    $q = db()->prepare(
+        'SELECT n.ngmID FROM imageGroupAssoc a'
+        . ' JOIN nfsGroupMembers n ON n.ngmGroupID = a.igaStorageGroupID'
+        . ' WHERE a.igaImageID = ? AND a.igaPrimary = 1 AND n.ngmIsMasterNode = 1 AND n.ngmIsEnabled = 1'
+        . ' ORDER BY n.ngmID LIMIT 1'
+    );
+    $q->execute([(int)($task['taskImageID'] ?: $task['hostImage'])]);
+    $id = (int)$q->fetchColumn();
+    return $id > 0 ? $id : null;
+}
+
+function setTargetModeAuto(int $targetId): void
+{
+    db()->prepare("UPDATE nfsondemandTargets SET ntMode = 'auto' WHERE ntID = ? AND ntMode = 'manual'")
+        ->execute([$targetId]);
+}
+
+// ---------------------------------------------------------------------------
+// State (which rules the helper opened) and locking
+
+/** @return resource */
+function lock(int $wait = 20)
+{
+    if (!is_dir(STATE_DIR)) {
+        @mkdir(STATE_DIR, 0750, true);
+    }
+    $f = fopen(LOCK_FILE, 'c');
+    if ($f === false) {
+        throw new RuntimeException('cannot open ' . LOCK_FILE);
+    }
+    $end = microtime(true) + $wait;
+    while (!flock($f, LOCK_EX | LOCK_NB)) {
+        if (microtime(true) > $end) {
+            throw new RuntimeException("another run holds the lock for more than $wait s");
+        }
+        usleep(100000);
+    }
+    return $f;
+}
+
+function loadState(): array
+{
+    $s = ['version' => 1, 'rules' => [], 'targets' => [], 'checked' => 0];
+    if (is_file(STATE_FILE)) {
+        $d = json_decode((string)file_get_contents(STATE_FILE), true);
+        if (is_array($d)) {
+            $s = array_merge($s, $d);
+        }
+    }
+    return $s;
+}
+
+function saveState(array $s): void
+{
+    ksort($s['rules']);
+    $tmp = STATE_FILE . '.tmp';
+    file_put_contents($tmp, json_encode($s, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+    @chgrp($tmp, webGroup());
+    @chmod($tmp, 0640);
+    rename($tmp, STATE_FILE);
+}
+
+function ruleKey(int $targetId, string $client, string $path): string
+{
+    return "$targetId|$client|$path";
+}
+
+// ---------------------------------------------------------------------------
+// Backends: exportfs on this server or over SSH
+
+/** @return array{0:int,1:string,2:string} */
+function exportfs(array $t, array $args, int $timeout = 15): array
+{
+    if ($t['type'] === 'local') {
+        return run(array_merge([$t['exportfs']], $args), $timeout);
+    }
+    if (!is_file($t['key'])) {
+        return [255, '', 'no SSH key for this target yet: create one on the Targets page'];
+    }
+    if (!is_file($t['known_hosts'])) {
+        return [255, '', 'the host key of this target is not trusted yet: load and confirm it on the Targets page'];
+    }
+    $remote = ($t['sudo'] ? 'sudo -n ' : '') . escapeshellarg($t['exportfs']);
+    foreach ($args as $a) {
+        $remote .= ' ' . escapeshellarg($a);
+    }
+    [$code, $stdout, $stderr] = run([
+        SSH, '-F', '/dev/null',
+        '-i', $t['key'],
+        '-p', (string)$t['port'],
+        '-o', 'IdentitiesOnly=yes',
+        '-o', 'BatchMode=yes',
+        '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'UserKnownHostsFile=' . $t['known_hosts'],
+        '-o', 'ConnectTimeout=6',
+        '-o', 'ServerAliveInterval=5',
+        '-o', 'ServerAliveCountMax=2',
+        '-o', 'LogLevel=ERROR',
+        $t['user'] . '@' . $t['host'],
+        $remote,
+    ], $timeout);
+    if ($code !== 0 && $t['sudo']) {
+        $stderr = remoteSudoError($stderr, $t) ?? $stderr;
+    }
+    return [$code, $stdout, $stderr];
+}
+
+/** A clearer text when sudo on an SSH target refused exportfs, else null. */
+function remoteSudoError(string $stderr, array $t): ?string
+{
+    if (!preg_match(
+        '/^sudo: (a password is required|a terminal is required|.*is not allowed to run sudo|.*not in the sudoers file|.*may not run sudo)/mi',
+        $stderr
+    )) {
+        return null;
+    }
+    return "sudo on {$t['host']} does not let {$t['user']} run {$t['exportfs']} without a password: "
+        . 'check the sudoers rule on that server (a system update may have removed it). sudo said: ' . trim($stderr);
+}
+
+/** @return list<array{path:string,client:string,options:string}>|string the exports, or an error text */
+function listExports(array $t): array|string
+{
+    [$code, $stdout, $stderr] = exportfs($t, ['-v']);
+    if ($code !== 0) {
+        return trim("exportfs -v exited with $code: $stderr");
+    }
+    return parseExports($stdout);
+}
+
+function openExport(array $t, string $client, string $path, string $access): ?string
+{
+    $opts = $access . ($t["options_$access"] !== '' ? ',' . $t["options_$access"] : '');
+    [$code, , $stderr] = exportfs($t, ['-o', $opts, "$client:$path"]);
+    return $code === 0 ? null : trim("exportfs -o exited with $code: $stderr");
+}
+
+function closeExport(array $t, string $client, string $path): ?string
+{
+    [$code, , $stderr] = exportfs($t, ['-u', "$client:$path"]);
+    if ($code === 0 || str_contains($stderr, 'Could not find')) {
+        return null;
+    }
+    return trim("exportfs -u exited with $code: $stderr");
+}
+
+// ---------------------------------------------------------------------------
+// Permanent exports of this server (local targets)
+
+/** @return list<string> /etc/exports and /etc/exports.d/*.exports */
+function localExportFiles(): array
+{
+    $files = is_file('/etc/exports') ? ['/etc/exports'] : [];
+    return array_merge($files, glob('/etc/exports.d/*.exports') ?: []);
+}
+
+/**
+ * Comments out the lines of the permanent export files that share $paths with
+ * everyone ("*"), with a backup of each changed file. Returns the changed files.
+ */
+function disableLocalWorldExports(array $paths, ?array $files = null): array
+{
+    $changed = [];
+    foreach ($files ?? localExportFiles() as $file) {
+        $lines = file($file, FILE_IGNORE_NEW_LINES);
+        $dirty = false;
+        foreach ($lines as $i => $line) {
+            $trim = ltrim($line);
+            if ($trim === '' || $trim[0] === '#') {
+                continue;
+            }
+            if (!preg_match('~^("[^"]+"|\S+)\s+(.*)$~', $trim, $m)) {
+                continue;
+            }
+            $path = normalPath(trim($m[1], '"'));
+            if (!in_array($path, $paths, true)) {
+                continue;
+            }
+            if (preg_match('~(^|\s)\*(\(|\s|$)~', $m[2]) || preg_match('~^\(~', $m[2])) {
+                $lines[$i] = '# fog-nfsondemand ' . date('Y-m-d') . ' (open to everyone): ' . $line;
+                $dirty = true;
+            }
+        }
+        if ($dirty) {
+            $backup = $file . '.fog-nfsondemand-' . date('Ymd-His') . '.bak';
+            copy($file, $backup);
+            file_put_contents($file, implode("\n", $lines) . "\n");
+            $changed[] = $file;
+        }
+    }
+    return $changed;
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/** web open <ip> <taskId>: the plugin hook, when FOS asks FOG for its task. */
+function cmdOpen(array $argv): int
+{
+    $ip = $argv[3] ?? '';
+    $taskId = intArg($argv, 4, 'taskId');
+    if (!validIpv4($ip)) {
+        throw new InvalidArgumentException('ip must be an IPv4 address');
+    }
+    $s = settings();
+    if ($s['enabled'] !== '1') {
+        return 0;
+    }
+    $task = task($taskId);
+    if ($task === null) {
+        throw new Refused("task $taskId does not exist", 'task_missing');
+    }
+    $access = accessForKernelArgs((string)$task['ttKernelArgs']);
+    if ($access === null) {
+        return 0; // this task type does not use NFS
+    }
+    $nodeId = nodeForTask($task);
+    $targetId = $nodeId ? targetIdForNode($nodeId) : null;
+    if ($targetId === null) {
+        return 0; // the node is not managed by the plugin
+    }
+    $row = targetRow($targetId);
+    if ($row === null) {
+        return 0;
+    }
+    $info = [
+        'target' => $targetId, 'tname' => (string)$row['ntName'], 'ip' => $ip,
+        'task' => $taskId, 'ttype' => $task['ttName'], 'host' => $task['hostName'],
+        'image' => $task['imageName'],
+    ];
+    try {
+        $t = target($row);
+        if (!$t['enabled']) {
+            return 0;
+        }
+        if ($t['mode'] === 'closed') {
+            throw new Refused("target {$t['name']} is closed", 'target_closed');
+        }
+        if (!in_array((int)$task['taskStateID'], ACTIVE_TASK_STATES, true)) {
+            throw new Refused("task $taskId is not running", 'task_inactive');
+        }
+        if (!cidrWithinAny($ip, $t['networks'])) {
+            throw new Refused("$ip is not in the client networks of {$t['name']}", 'not_in_networks');
+        }
+        if ($t['boot_ip'] && (string)$task['taskBootIP'] !== '' && $task['taskBootIP'] !== $ip) {
+            throw new Refused("task $taskId booted from {$task['taskBootIP']}, not from $ip", 'boot_ip_mismatch');
+        }
+        $path = $access === 'rw' ? $t['capture_path'] : $t['image_path'];
+        $lock = lock();
+        $state = loadState();
+        foreach ($state['rules'] as $r) {
+            if (($r['task'] ?? 0) === $taskId && $r['ip'] !== $ip) {
+                throw new Refused("task $taskId already has NFS open for {$r['ip']}", 'other_ip_for_task');
+            }
+        }
+        $key = ruleKey($t['id'], $ip, $path);
+        $error = openExport($t, $ip, $path, $access);
+        if ($error !== null) {
+            event('failed', $info + ['path' => $path, 'access' => $access, 'error' => $error]);
+            fwrite(STDERR, $error . "\n");
+            return 1;
+        }
+        $before = $state['rules'][$key] ?? null;
+        $state['rules'][$key] = [
+            'target' => $t['id'], 'ip' => $ip, 'path' => $path, 'access' => $access,
+            'source' => 'task', 'task' => $taskId, 'ttype' => $task['ttName'],
+            'host' => $task['hostName'], 'image' => $task['imageName'],
+            'opened' => ($before && ($before['task'] ?? 0) === $taskId) ? $before['opened'] : time(),
+        ];
+        saveState($state);
+        flock($lock, LOCK_UN);
+        if (!$before) {
+            event('opened', $info + ['path' => $path, 'access' => $access]);
+        }
+        return 0;
+    } catch (Refused $e) {
+        event('refused', $info + ['reason' => $e->reason, 'error' => $e->getMessage()]);
+        fwrite(STDERR, $e->getMessage() . "\n");
+        return 2;
+    }
+}
+
+/** Closes one rule, logs it and removes it from the state. Returns an error or null. */
+function closeRule(array &$state, string $key, ?array $t, string $reason, string $by = ''): ?string
+{
+    $r = $state['rules'][$key];
+    $error = $t === null
+        ? 'the connection details of the target are gone, the rule cannot be closed'
+        : closeExport($t, $r['ip'], $r['path']);
+    $info = [
+        'target' => $r['target'], 'ip' => $r['ip'], 'path' => $r['path'], 'access' => $r['access'],
+        'task' => $r['task'] ?? null, 'ttype' => $r['ttype'] ?? null, 'host' => $r['host'] ?? null,
+        'image' => $r['image'] ?? null, 'reason' => $reason,
+    ] + ($by !== '' ? ['by' => $by] : []);
+    if ($error !== null) {
+        event('failed', $info + ['error' => $error]);
+        if ($t === null) {
+            unset($state['rules'][$key]); // nothing left to retry with
+        }
+        return $error;
+    }
+    unset($state['rules'][$key]);
+    event('closed', $info);
+    return null;
+}
+
+/** web close <targetId> <client> <by>: close one rule from the web UI. */
+function cmdClose(array $argv): int
+{
+    $targetId = intArg($argv, 3, 'targetId');
+    $client = $argv[4] ?? '';
+    $by = sanitizeBy($argv[5] ?? '');
+    if (parseCidr($client) === null) {
+        throw new InvalidArgumentException('client must be an IPv4 address or network');
+    }
+    $row = targetRow($targetId);
+    $t = null;
+    if ($row !== null) {
+        try {
+            $t = target($row);
+        } catch (Refused) {
+            $t = null;
+        }
+    }
+    $lock = lock();
+    $state = loadState();
+    $errors = [];
+    foreach (array_keys($state['rules']) as $key) {
+        $r = $state['rules'][$key];
+        if ($r['target'] === $targetId && $r['ip'] === $client) {
+            $e = closeRule($state, $key, $t, 'closed_by_user', $by);
+            if ($r['source'] === 'manual' && $t !== null && $t['mode'] === 'manual') {
+                // Else the next cleanup would open the manual rule again.
+                setTargetModeAuto($targetId);
+                event('mode', ['target' => $targetId, 'tname' => $t['name'], 'mode' => 'auto',
+                    'reason' => 'manual_closed', 'by' => $by]);
+            } elseif ($r['source'] === 'manual') {
+                setTargetModeAuto($targetId);
+            }
+            if ($e !== null) {
+                $errors[] = $e;
+            }
+        }
+    }
+    saveState($state);
+    flock($lock, LOCK_UN);
+    if ($errors) {
+        fwrite(STDERR, implode("\n", $errors) . "\n");
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * web apply <targetId> <by>: apply the mode the web UI just saved. Closed:
+ * close every rule of the target. Manual: open the manual rule. Automatic:
+ * close the manual rule.
+ */
+function cmdApply(array $argv): int
+{
+    $targetId = intArg($argv, 3, 'targetId');
+    $by = sanitizeBy($argv[4] ?? '');
+    $row = targetRow($targetId);
+    if ($row === null) {
+        throw new Refused("target $targetId does not exist", 'bad_target');
+    }
+    $t = target($row);
+    // Refuse a manual opening the limits do not allow before touching
+    // anything, so that what is open stays open and the log stays true.
+    if ($t['mode'] === 'manual' && $t['enabled'] && $t['manual'] === null) {
+        $msg = 'the manual opening is outside the client networks or the limits';
+        event('refused', ['target' => $targetId, 'tname' => $t['name'], 'ip' => (string)($row['ntManualScope'] ?? ''),
+            'access' => (string)($row['ntManualAccess'] ?? ''), 'by' => $by, 'reason' => 'manual_not_allowed', 'error' => $msg]);
+        throw new Refused($msg, 'manual_not_allowed');
+    }
+    $lock = lock();
+    $state = loadState();
+    $errors = [];
+    event('mode', ['target' => $targetId, 'tname' => $t['name'], 'mode' => $t['mode'], 'by' => $by]
+        + ($t['manual'] ? ['scope' => $t['manual']['scope'], 'access' => $t['manual']['access'],
+            'until' => date('c', $t['manual']['until'])] : []));
+    foreach (array_keys($state['rules']) as $key) {
+        $r = $state['rules'][$key];
+        if ($r['target'] !== $targetId) {
+            continue;
+        }
+        $close = $t['mode'] === 'closed' || !$t['enabled']
+            || ($r['source'] === 'manual' && ($t['mode'] !== 'manual' || !$t['manual']
+                || $t['manual']['scope'] !== $r['ip'] || $t['manual']['access'] !== $r['access']));
+        if ($close) {
+            $e = closeRule($state, $key, $t, $t['mode'] === 'closed' ? 'target_closed' : 'mode_changed', $by);
+            if ($e !== null) {
+                $errors[] = $e;
+            }
+        }
+    }
+    if ($t['mode'] === 'manual' && $t['enabled']) {
+        $m = $t['manual'];
+        $path = $m['access'] === 'rw' ? $t['capture_path'] : $t['image_path'];
+        $key = ruleKey($targetId, $m['scope'], $path);
+        $e = openExport($t, $m['scope'], $path, $m['access']);
+        if ($e !== null) {
+            $errors[] = $e;
+            event('failed', ['target' => $targetId, 'ip' => $m['scope'], 'path' => $path, 'access' => $m['access'], 'error' => $e]);
+        } else {
+            $isNew = !isset($state['rules'][$key]);
+            $state['rules'][$key] = [
+                'target' => $targetId, 'ip' => $m['scope'], 'path' => $path, 'access' => $m['access'],
+                'source' => 'manual', 'by' => $m['by'], 'until' => $m['until'],
+                'opened' => $state['rules'][$key]['opened'] ?? time(),
+            ];
+            if ($isNew) {
+                event('opened', ['target' => $targetId, 'tname' => $t['name'], 'ip' => $m['scope'], 'path' => $path,
+                    'access' => $m['access'], 'by' => $m['by'], 'reason' => 'manual', 'until' => date('c', $m['until'])]);
+            }
+        }
+    }
+    saveState($state);
+    flock($lock, LOCK_UN);
+    if ($errors) {
+        fwrite(STDERR, implode("\n", $errors) . "\n");
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Checks one target: lists its exports, puts back rules the helper opened that
+ * are missing (the server restarted or reloaded its exports), and reports
+ * exports of the image paths that the helper did not open.
+ */
+function checkTarget(array $t, array &$state, array $settings): array
+{
+    $report = ['name' => $t['name'], 'checked' => time(), 'ok' => false, 'error' => null,
+        'everyone' => [], 'wide' => [], 'other' => [], 'fixed' => []];
+    $exports = listExports($t);
+    if ($t['type'] === 'local' && is_array($exports) && $settings['baseline'] === 'fix') {
+        $world = array_filter($exports, fn($e) => in_array($e['path'], [$t['image_path'], $t['capture_path']], true)
+            && clientWidth($e['client']) === 'everyone');
+        if ($world) {
+            $changed = disableLocalWorldExports([$t['image_path'], $t['capture_path']]);
+            if ($changed) {
+                run([$t['exportfs'], '-ra'], 30);
+                $report['fixed'] = $changed;
+                event('baseline_fixed', ['target' => $t['id'], 'tname' => $t['name'], 'files' => $changed]);
+                $exports = listExports($t);
+            }
+        }
+    }
+    if (is_string($exports)) {
+        $report['error'] = $exports;
+        return $report;
+    }
+    $report['ok'] = true;
+    $present = [];
+    foreach ($exports as $e) {
+        $present[ruleKey($t['id'], $e['client'], $e['path'])] = accessOfOptions($e['options']);
+    }
+    // Put back rules that are missing on the target.
+    foreach ($state['rules'] as $key => $r) {
+        if ($r['target'] === $t['id'] && !isset($present[$key])) {
+            $err = openExport($t, $r['ip'], $r['path'], $r['access']);
+            event($err === null ? 'reapplied' : 'failed', ['target' => $t['id'], 'tname' => $t['name'],
+                'ip' => $r['ip'], 'path' => $r['path'], 'access' => $r['access']] + ($err ? ['error' => $err] : []));
+            if ($err === null) {
+                $present[$key] = $r['access'];
+            }
+        }
+    }
+    foreach ($exports as $e) {
+        if (!in_array($e['path'], [$t['image_path'], $t['capture_path']], true)) {
+            continue;
+        }
+        if (isset($state['rules'][ruleKey($t['id'], $e['client'], $e['path'])])) {
+            continue;
+        }
+        $width = clientWidth($e['client']);
+        $report[$width === 'host' ? 'other' : $width][] = [
+            'path' => $e['path'], 'client' => $e['client'], 'access' => accessOfOptions($e['options']),
+        ];
+    }
+    return $report;
+}
+
+/** cleanup: run by the timer every 30 seconds. */
+function cmdCleanup(): int
+{
+    $lock = lock(25);
+    $state = loadState();
+    $settings = settings();
+    $rows = targetRows();
+    $targets = [];
+    $invalid = [];
+    foreach ($rows as $id => $row) {
+        try {
+            $targets[$id] = target($row);
+        } catch (Refused $e) {
+            $invalid[$id] = $e->getMessage();
+        }
+    }
+    $now = time();
+    $states = taskStates(array_column($state['rules'], 'task'));
+    foreach (array_keys($state['rules']) as $key) {
+        $r = $state['rules'][$key];
+        $t = $targets[$r['target']] ?? null;
+        $reason = null;
+        if (!isset($rows[$r['target']])) {
+            $reason = 'target_removed';
+        } elseif ($t === null) {
+            $reason = 'target_invalid';
+        } elseif (!$t['enabled']) {
+            $reason = 'target_disabled';
+        } elseif ($t['mode'] === 'closed') {
+            $reason = 'target_closed';
+        } elseif ($r['source'] === 'manual') {
+            if ($t['mode'] !== 'manual' || $t['manual'] === null || (int)$r['until'] <= $now) {
+                $reason = 'manual_ended';
+            }
+        } else {
+            $st = $states[$r['task']] ?? 0;
+            if (in_array($st, ACTIVE_TASK_STATES, true)) {
+                unset($state['rules'][$key]['ended']);
+            } else {
+                $ended = $state['rules'][$key]['ended'] ??= $now;
+                if ($now - $ended >= $t['close_delay']) {
+                    $reason = $st === 0 ? 'task_missing' : 'task_finished';
+                }
+            }
+        }
+        if ($reason === null && $t !== null && $now - (int)$r['opened'] > $t['max_hours'] * 3600
+            && $r['source'] === 'task') {
+            $reason = 'too_old';
+        }
+        if ($reason !== null) {
+            // A target that was removed or is invalid: the rule cannot be closed
+            // over its connection any more, so try the last valid settings.
+            $tc = $t ?? ($state['targets'][$r['target']]['conn'] ?? null);
+            if ($tc !== null && in_array($reason, ['manual_ended'], true)) {
+                setTargetModeAuto($r['target']);
+            }
+            closeRule($state, $key, $tc, $reason);
+        }
+    }
+    // Manual openings that ran out while no rule was open, or the timer missed.
+    foreach ($targets as $id => $t) {
+        if ($t['mode'] === 'manual' && ($t['manual'] === null || $t['manual']['until'] <= $now)) {
+            setTargetModeAuto($id);
+            event('mode', ['target' => $id, 'tname' => $t['name'], 'mode' => 'auto', 'reason' => 'manual_ended']);
+        }
+    }
+    $reports = [];
+    $withRules = array_count_values(array_map(fn($r) => (int)$r['target'], $state['rules']));
+    foreach ($targets as $id => $t) {
+        if (!$t['enabled']) {
+            continue;
+        }
+        $prev = $state['targets'][$id] ?? [];
+        // A target over SSH is checked every run only while it has rules (to
+        // put back rules a restart of the server dropped). Otherwise as often
+        // as the setting says (ten minutes by default, never with 0), and
+        // every minute while it is unreachable: every SSH login ends up in
+        // the log of the storage server.
+        $age = $now - (int)($prev['checked'] ?? 0);
+        $every = max(0, (int)$settings['idle_check']) * 60;
+        $due = $t['type'] === 'local' || isset($withRules[$id])
+            || ($every > 0 && ($age >= $every || (empty($prev['ok']) && $age >= 60)));
+        if (!$due) {
+            $reports[$id] = ['conn' => $t] + $prev;
+            continue;
+        }
+        $report = checkTarget($t, $state, $settings);
+        if (($prev['ok'] ?? null) !== $report['ok']) {
+            event($report['ok'] ? 'health_ok' : 'health_error', ['target' => $id, 'tname' => $t['name']]
+                + ($report['error'] ? ['error' => $report['error']] : []));
+        }
+        $everyone = array_map(fn($e) => $e['client'] . ':' . $e['path'], $report['everyone']);
+        if ($everyone && $everyone !== ($prev['everyone_keys'] ?? [])) {
+            event('open_to_everyone', ['target' => $id, 'tname' => $t['name'], 'exports' => $everyone]);
+        }
+        $report['everyone_keys'] = $everyone;
+        // What closing needs if the target disappears later.
+        $report['conn'] = $t;
+        $reports[$id] = $report;
+    }
+    foreach ($invalid as $id => $msg) {
+        $reports[$id] = ['name' => (string)$rows[$id]['ntName'], 'checked' => $now, 'ok' => false,
+            'error' => $msg, 'everyone' => [], 'wide' => [], 'other' => [], 'fixed' => [],
+            'conn' => $state['targets'][$id]['conn'] ?? null];
+    }
+    $state['targets'] = $reports;
+    $state['checked'] = $now;
+    $state['helper'] = VERSION;
+    saveState($state);
+    removeStaleKeys(array_keys($rows), $state);
+    flock($lock, LOCK_UN);
+    return 0;
+}
+
+/** web test <targetId>: read-only check of one target, JSON for the web UI. */
+function cmdTest(array $argv): int
+{
+    $targetId = intArg($argv, 3, 'targetId');
+    $row = targetRow($targetId);
+    if ($row === null) {
+        throw new Refused("target $targetId does not exist", 'bad_target');
+    }
+    try {
+        $t = target($row);
+    } catch (Refused $e) {
+        outJson(['ok' => false, 'error' => $e->getMessage()]);
+        return 2;
+    }
+    $exports = listExports($t);
+    if (is_string($exports)) {
+        outJson(['ok' => false, 'error' => $exports]);
+        return 1;
+    }
+    $mine = [];
+    foreach ($exports as $e) {
+        if (in_array($e['path'], [$t['image_path'], $t['capture_path']], true)) {
+            $mine[] = $e + ['width' => clientWidth($e['client'])];
+        }
+    }
+    outJson(['ok' => true, 'exports' => $mine, 'all' => count($exports)]);
+    return 0;
+}
+
+function keyPaths(int $targetId): array
+{
+    return [KEY_DIR . "/target-$targetId", KNOWN_DIR . "/target-$targetId"];
+}
+
+/** Local IPv4 addresses of this server, for the from= option of the key. */
+function localAddresses(): array
+{
+    $ips = [];
+    foreach ((array)@net_get_interfaces() as $name => $if) {
+        if ($name === 'lo') {
+            continue;
+        }
+        foreach ($if['unicast'] ?? [] as $u) {
+            if ((int)($u['family'] ?? 0) === 2 && isset($u['address'])) {
+                $ips[] = $u['address'];
+            }
+        }
+    }
+    return array_values(array_unique($ips));
+}
+
+/** web keygen <targetId>: create the target's SSH key if it has none, print the public key. */
+function cmdKeygen(array $argv): int
+{
+    $targetId = intArg($argv, 3, 'targetId');
+    if (targetRow($targetId) === null) {
+        throw new Refused("target $targetId does not exist", 'bad_target');
+    }
+    [$key] = keyPaths($targetId);
+    if (!is_file($key)) {
+        [$code, , $err] = run([SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-C',
+            'fog-nfsondemand-target-' . $targetId . '@' . gethostname(), '-f', $key], 30);
+        if ($code !== 0) {
+            outJson(['ok' => false, 'error' => "ssh-keygen exited with $code: $err"]);
+            return 1;
+        }
+        chmod($key, 0600);
+        event('key_created', ['target' => $targetId]);
+    }
+    outJson(['ok' => true, 'public_key' => trim((string)@file_get_contents("$key.pub")), 'from' => localAddresses()]);
+    return 0;
+}
+
+/** web hostkey <targetId>: fetch the host keys of an SSH target for the admin to confirm. */
+function cmdHostkey(array $argv): int
+{
+    $targetId = intArg($argv, 3, 'targetId');
+    $row = targetRow($targetId);
+    if ($row === null) {
+        throw new Refused("target $targetId does not exist", 'bad_target');
+    }
+    $t = target($row);
+    if ($t['type'] !== 'ssh') {
+        throw new Refused('a local target has no host key', 'bad_target');
+    }
+    [$code, $stdout, $err] = run([SSH_KEYSCAN, '-T', '5', '-p', (string)$t['port'], '-t', 'ed25519,ecdsa,rsa', $t['host']], 20);
+    $lines = array_values(array_filter(explode("\n", trim($stdout)), fn($l) => $l !== '' && $l[0] !== '#'));
+    if (!$lines) {
+        outJson(['ok' => false, 'error' => trim("no host key received from {$t['host']}:{$t['port']} ($code) $err")]);
+        return 1;
+    }
+    [, $known] = keyPaths($targetId);
+    file_put_contents("$known.pending", implode("\n", $lines) . "\n");
+    chmod("$known.pending", 0644);
+    [, $fp] = run([SSH_KEYGEN, '-l', '-f', "$known.pending"], 10);
+    $prints = [];
+    foreach (explode("\n", trim($fp)) as $l) {
+        if (preg_match('~^(\d+)\s+(SHA256:\S+)\s+.*\((\w+)\)$~', $l, $m)) {
+            $prints[] = ['fingerprint' => $m[2], 'type' => $m[3], 'bits' => (int)$m[1]];
+        }
+    }
+    outJson(['ok' => true, 'fingerprints' => $prints, 'trusted' => is_file($known)]);
+    return 0;
+}
+
+/** web trust <targetId> <fingerprint> <by>: trust the fetched host key with this fingerprint. */
+function cmdTrust(array $argv): int
+{
+    $targetId = intArg($argv, 3, 'targetId');
+    $want = $argv[4] ?? '';
+    $by = sanitizeBy($argv[5] ?? '');
+    if (!preg_match('~^SHA256:[A-Za-z0-9+/]{43}$~', $want)) {
+        throw new InvalidArgumentException('fingerprint must look like SHA256:...');
+    }
+    [, $known] = keyPaths($targetId);
+    if (!is_file("$known.pending")) {
+        throw new Refused('load the host key first', 'bad_target');
+    }
+    $keep = [];
+    foreach (file("$known.pending", FILE_IGNORE_NEW_LINES) as $line) {
+        [, $fp] = run([SSH_KEYGEN, '-l', '-f', '-'], 10, $line . "\n");
+        if (str_contains($fp, $want . ' ')) {
+            $keep[] = $line;
+        }
+    }
+    if (!$keep) {
+        throw new Refused('no fetched host key has this fingerprint', 'bad_target');
+    }
+    file_put_contents($known, implode("\n", $keep) . "\n");
+    chmod($known, 0644);
+    unlink("$known.pending");
+    event('hostkey_trusted', ['target' => $targetId, 'fingerprint' => $want, 'by' => $by]);
+    outJson(['ok' => true]);
+    return 0;
+}
+
+/** web fix-exports <targetId> <by>: switch off this server's exports that are open to everyone. */
+function cmdFixExports(array $argv): int
+{
+    $targetId = intArg($argv, 3, 'targetId');
+    $by = sanitizeBy($argv[4] ?? '');
+    $row = targetRow($targetId);
+    if ($row === null) {
+        throw new Refused("target $targetId does not exist", 'bad_target');
+    }
+    $t = target($row);
+    if ($t['type'] !== 'local') {
+        throw new Refused('only the exports of this server can be changed from here', 'bad_target');
+    }
+    $lock = lock();
+    $changed = disableLocalWorldExports([$t['image_path'], $t['capture_path']]);
+    if ($changed) {
+        run([$t['exportfs'], '-ra'], 30);
+        event('baseline_fixed', ['target' => $targetId, 'tname' => $t['name'], 'files' => $changed, 'by' => $by]);
+    }
+    flock($lock, LOCK_UN);
+    // exportfs -ra dropped the rules opened at run time: put them back now.
+    cmdCleanup();
+    outJson(['ok' => true, 'changed' => $changed]);
+    return 0;
+}
+
+/** close-all: close every rule the helper opened (the uninstaller runs it). */
+function cmdCloseAll(): int
+{
+    $lock = lock(30);
+    $state = loadState();
+    $failed = 0;
+    foreach (array_keys($state['rules']) as $key) {
+        $r = $state['rules'][$key];
+        $t = null;
+        $row = targetRow((int)$r['target']);
+        try {
+            $t = $row ? target($row) : ($state['targets'][$r['target']]['conn'] ?? null);
+        } catch (Refused) {
+            $t = $state['targets'][$r['target']]['conn'] ?? null;
+        }
+        if (closeRule($state, $key, $t, 'close_all') !== null) {
+            $failed++;
+        }
+    }
+    saveState($state);
+    flock($lock, LOCK_UN);
+    out($failed ? "$failed rule(s) could not be closed, see " . LOG_FILE : 'all rules closed');
+    return $failed ? 1 : 0;
+}
+
+/** restore-exports: uncomment the lines of this server's export files that the helper commented out. */
+function cmdRestoreExports(): int
+{
+    $lock = lock(30);
+    $restored = [];
+    foreach (localExportFiles() as $file) {
+        $text = (string)file_get_contents($file);
+        $new = preg_replace('~^# fog-nfsondemand \d{4}-\d{2}-\d{2} \(open to everyone\): ~m', '', $text, -1, $count);
+        if ($count > 0 && is_string($new)) {
+            copy($file, $file . '.fog-nfsondemand-' . date('Ymd-His') . '.bak');
+            file_put_contents($file, $new);
+            $restored[] = "$file ($count)";
+        }
+    }
+    if ($restored) {
+        try {
+            $exportfs = limits()['local_exportfs'];
+        } catch (Throwable) {
+            $exportfs = '/usr/sbin/exportfs';
+        }
+        run([$exportfs, '-ra'], 30);
+        event('baseline_restored', ['files' => $restored]);
+    }
+    flock($lock, LOCK_UN);
+    out($restored ? 'restored: ' . implode(', ', $restored) : 'nothing to restore');
+    return 0;
+}
+
+/** init-limits <webUser>: a first limits.conf built from the FOG storage nodes. */
+function cmdInitLimits(array $argv): int
+{
+    $web = preg_match('~^[a-z_][a-z0-9_-]{0,31}$~i', $argv[2] ?? '') ? $argv[2] : 'www-data';
+    $paths = [];
+    try {
+        foreach (db()->query('SELECT DISTINCT ngmRootPath FROM nfsGroupMembers') as $r) {
+            $p = normalPath((string)$r['ngmRootPath']);
+            if (validPath($p) && $p !== '/' && $p !== '') {
+                $paths[$p] = true;
+            }
+        }
+    } catch (Throwable) {
+    }
+    if (!$paths) {
+        $paths['/images'] = true;
+    }
+    $ro = $rw = '';
+    foreach (array_keys($paths) as $p) {
+        $ro .= "allowed_ro_path[] = $p\n";
+        $rw .= "allowed_rw_path[] = $p/dev\n";
+    }
+    $comment = '';
+    foreach (array_keys($paths) as $p) {
+        $comment .= "; allowed_rw_path[] = $p\n";
+    }
+    echo <<<CONF
+; NFS On Demand for FOG: security limits.
+;
+; Only root can change this file. The FOG web UI configures targets only
+; within these limits, so even a compromised web server cannot use the
+; plugin to share anything else. After a change nothing needs restarting.
+
+; The user the FOG web server runs as (it may call the helper through sudo).
+web_user = $web
+
+; Paths the plugin may share read-only (deploy) and read-write (capture).
+$ro
+$rw
+; A NAS that shares the whole image folder as one export needs the image
+; folder itself as the capture path. Uncomment the line for such a NAS:
+$comment
+; Client networks that may ever get a rule. Targets can only narrow this.
+allowed_network[] = 10.0.0.0/8
+allowed_network[] = 172.16.0.0/12
+allowed_network[] = 192.168.0.0/16
+
+; Allow the export option no_root_squash (some NAS exports need it).
+allow_no_root_squash = yes
+
+; Allow "Open manually" with write access (capture by hand).
+allow_manual_rw = no
+
+; The longest manual opening in minutes and the longest life of any rule in hours.
+max_manual_minutes = 480
+max_rule_hours = 24
+
+; exportfs on this server, for local targets.
+local_exportfs = /usr/sbin/exportfs
+
+CONF;
+    return 0;
+}
+
+/** doctor: a readable self-check for the admin. */
+function cmdDoctor(): int
+{
+    $problems = 0;
+    $check = function (bool $ok, string $text, string $hint = '') use (&$problems): void {
+        out(($ok ? '[ ok ] ' : '[FAIL] ') . $text . (!$ok && $hint !== '' ? "\n       -> $hint" : ''));
+        if (!$ok) {
+            $problems++;
+        }
+    };
+    out('fog-nfsondemand ' . VERSION);
+    $check(posix_geteuid() === 0, 'running as root', 'run it with sudo');
+    try {
+        $l = limits();
+        $check(true, LIMITS_FILE . ' (web user ' . $l['web_user'] . ')');
+    } catch (Throwable $e) {
+        $check(false, 'limits: ' . $e->getMessage(), 'run server/install.sh');
+        return 1;
+    }
+    try {
+        db()->query('SELECT 1 FROM nfsondemandTargets LIMIT 1');
+        $check(true, 'FOG database and the plugin tables');
+    } catch (Throwable $e) {
+        $check(false, 'FOG database: ' . $e->getMessage(), 'activate and install the plugin in FOG (Plugin Management)');
+    }
+    $sudoers = '/etc/sudoers.d/fog-nfsondemand';
+    $check(is_file($sudoers), $sudoers, 'run server/install.sh');
+    [$code] = run(['/usr/bin/systemctl', 'is-active', '--quiet', 'fog-nfsondemand-cleanup.timer'], 10);
+    $check($code === 0, 'cleanup timer is active', 'systemctl enable --now fog-nfsondemand-cleanup.timer');
+    foreach ([STATE_DIR, LOG_DIR] as $d) {
+        $check(is_dir($d), "$d exists");
+    }
+    $s = settings();
+    out('       plugin enabled: ' . ($s['enabled'] === '1' ? 'yes' : 'no') . ', permanent exports: ' . $s['baseline']);
+    foreach (targetRows() as $id => $row) {
+        try {
+            $t = target($row);
+            $e = listExports($t);
+            $check(is_array($e), "target $id \"{$t['name']}\" ({$t['type']}" . ($t['enabled'] ? '' : ', switched off') . '): '
+                . (is_array($e) ? count($e) . ' exports listed' : $e));
+        } catch (Refused $ex) {
+            $check(false, "target $id \"{$row['ntName']}\": " . $ex->getMessage());
+        }
+    }
+    out($problems ? "$problems problem(s) found" : 'everything looks fine');
+    return $problems ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+
+function usage(): int
+{
+    fwrite(STDERR, <<<TXT
+fog-nfsondemand {$GLOBALS['VERSION_TEXT']}: NFS On Demand for FOG, root helper.
+
+For the admin (as root):
+  doctor                 check the installation and every target
+  cleanup                close finished rules and check targets (the timer runs it)
+  close-all              close every rule the helper opened
+  restore-exports        put back this server's exports the helper switched off
+  init-limits <webuser>  print a first limits.conf
+  version
+
+For the FOG web server (through sudo only):
+  web open <ip> <taskId>
+  web close <targetId> <client> <by>
+  web apply <targetId> <by>
+  web test <targetId>
+  web keygen <targetId>
+  web hostkey <targetId>
+  web trust <targetId> <fingerprint> <by>
+  web fix-exports <targetId> <by>
+  web version
+
+TXT);
+    return 64;
+}
+
+/**
+ * Uses the server's time zone for the log. PHP 8.2 and newer report UTC when
+ * php.ini sets nothing, so the system zone wins when there is one.
+ */
+function useSystemTimezone(): void
+{
+    $zone = '';
+    $link = @readlink('/etc/localtime');
+    if (is_string($link) && preg_match('~zoneinfo/(.+)$~', $link, $m)) {
+        $zone = $m[1];
+    } elseif (is_readable('/etc/timezone')) {
+        $zone = trim((string)file_get_contents('/etc/timezone'));
+    }
+    if ($zone !== '' && in_array($zone, timezone_identifiers_list(), true)) {
+        date_default_timezone_set($zone);
+    }
+}
+
+function main(array $argv): int
+{
+    $GLOBALS['VERSION_TEXT'] = VERSION;
+    useSystemTimezone();
+    $cmd = $argv[1] ?? '';
+    if ($cmd === 'version' || ($cmd === 'web' && ($argv[2] ?? '') === 'version')) {
+        out(VERSION);
+        return 0;
+    }
+    if (posix_geteuid() !== 0) {
+        fwrite(STDERR, "fog-nfsondemand must run as root\n");
+        return 1;
+    }
+    umask(0027);
+    try {
+        if ($cmd === 'web') {
+            // Called by the web server through sudo: only its own user may.
+            $caller = getenv('SUDO_USER') ?: 'root';
+            if ($caller !== 'root' && $caller !== limits()['web_user']) {
+                fwrite(STDERR, "user $caller may not call the web commands\n");
+                return 2;
+            }
+            return match ($argv[2] ?? '') {
+                'open' => cmdOpen($argv),
+                'close' => cmdClose($argv),
+                'apply' => cmdApply($argv),
+                'test' => cmdTest($argv),
+                'keygen' => cmdKeygen($argv),
+                'hostkey' => cmdHostkey($argv),
+                'trust' => cmdTrust($argv),
+                'fix-exports' => cmdFixExports($argv),
+                default => usage(),
+            };
+        }
+        return match ($cmd) {
+            'cleanup' => cmdCleanup(),
+            'close-all' => cmdCloseAll(),
+            'restore-exports' => cmdRestoreExports(),
+            'init-limits' => cmdInitLimits($argv),
+            'doctor' => cmdDoctor(),
+            default => usage(),
+        };
+    } catch (Refused $e) {
+        fwrite(STDERR, $e->getMessage() . "\n");
+        return 2;
+    } catch (InvalidArgumentException $e) {
+        fwrite(STDERR, $e->getMessage() . "\n");
+        return 64;
+    } catch (Throwable $e) {
+        fwrite(STDERR, get_class($e) . ': ' . $e->getMessage() . "\n");
+        return 1;
+    }
+}
+
+if (!defined('NFSOD_NO_MAIN')) {
+    exit(main($argv));
+}
