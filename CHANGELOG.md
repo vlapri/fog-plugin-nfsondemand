@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2 (2027-01-01)
+
+- Fixed: the plugin's entries in FOG's side menu were the generic "List All Nfsondemands" and "Create New Nfsondemand", and both opened the Overview. The side menu now lists the plugin's own pages (Overview, Targets, Add a target, Storage nodes, Events, Settings, Guide) in the language chosen in Settings, and "Add a target" opens the form. FOG hides the entries a user may not open.
+
 ## 1.0.1 (2027-01-01)
 
 - Fixed: the plugin's buttons did nothing in the browser (for example Save in Settings). FOG 1.8 cancels the native submit of every form, because its own pages post through JavaScript; the plugin now adds its own page script (`js/nfsondemand.js`) that posts its forms, the way FOG's own network pages do. Confirmation questions moved from `onsubmit` into that script.

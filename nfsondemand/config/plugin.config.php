@@ -28,6 +28,6 @@ $fog_plugin['description'] = 'NFS On Demand: keeps the NFS exports of your FOG s
     . 'Needs the root helper from the plugin\'s server folder: see the guide '
     . 'in the plugin menu.';
 $fog_plugin['menuicon'] = 'fas fa-shield-halved fa-fw';
-$fog_plugin['version'] = '1.0.1';
+$fog_plugin['version'] = '1.0.2';
 $fog_plugin['fog_min'] = '1.8.1';
 $fog_plugin['author'] = 'vlapri';

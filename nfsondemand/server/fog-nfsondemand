@@ -24,7 +24,7 @@
  */
 declare(strict_types=1);
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const ETC_DIR = '/etc/fog-nfsondemand';
 const LIMITS_FILE = ETC_DIR . '/limits.conf';
 const KEY_DIR = ETC_DIR . '/keys';

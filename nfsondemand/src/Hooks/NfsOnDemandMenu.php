@@ -41,7 +41,7 @@ class NfsOnDemandMenu extends \FOG\Base\Hook
      *
      * @var string
      */
-    public $description = 'Adds the NFS On Demand menu item, permissions and page script.';
+    public $description = 'Adds the NFS On Demand menu item and its entries, permissions and page script.';
     /**
      * Active.
      *
@@ -65,6 +65,7 @@ class NfsOnDemandMenu extends \FOG\Base\Hook
             ['MAIN_MENU_DATA', 'menuData'],
             ['PERMISSION_REGISTRY_DATA', 'permData'],
             ['PAGE_JS_FILES', 'pageJs'],
+            ['SUB_MENULINK_DATA', 'subMenu'],
         ]);
     }
 
@@ -94,6 +95,34 @@ class NfsOnDemandMenu extends \FOG\Base\Hook
     {
         $arguments['registry'][$this->node] = [
             'view', 'create', 'edit', 'delete',
+        ];
+    }
+
+    /**
+     * The plugin's entries under its item in the side menu.
+     *
+     * Without this FOG makes up "List All Nfsondemands" (sub=list) and
+     * "Create New Nfsondemand" (sub=add), two pages the plugin does not
+     * have: both showed the Overview. FOG drops each entry the user may not
+     * open (sub=addTarget needs nfsondemand.create, the others view).
+     *
+     * @param array $arguments the hook payload with 'menu' and 'node'
+     *
+     * @return void
+     */
+    public function subMenu($arguments)
+    {
+        if ($arguments['node'] !== $this->node) {
+            return;
+        }
+        $arguments['menu'] = [
+            'index' => Lang::t('tab.overview'),
+            'targets' => Lang::t('tab.targets'),
+            'addTarget' => Lang::t('target.add'),
+            'nodes' => Lang::t('tab.nodes'),
+            'events' => Lang::t('tab.events'),
+            'settings' => Lang::t('tab.settings'),
+            'guide' => Lang::t('tab.guide'),
         ];
     }
 
