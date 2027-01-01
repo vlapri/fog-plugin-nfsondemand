@@ -29,10 +29,10 @@ With the plugin:
 
 ## Installation
 
-Download `nfsondemand-1.0.0.tar.gz` from the [Releases](https://github.com/vlapri/fog-plugin-nfsondemand/releases) page. Short version (the guide inside the plugin has every step, also for Synology):
+Download the latest `nfsondemand-<version>.tar.gz` from the [Releases](https://github.com/vlapri/fog-plugin-nfsondemand/releases) page. Short version (the guide inside the plugin has every step, also for Synology):
 
 ```
-tar xzf nfsondemand-1.0.0.tar.gz
+tar xzf nfsondemand-*.tar.gz
 sudo bash nfsondemand/server/install.sh
 ```
 

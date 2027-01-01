@@ -41,7 +41,7 @@ class NfsOnDemandMenu extends \FOG\Base\Hook
      *
      * @var string
      */
-    public $description = 'Adds the NFS On Demand menu item and permissions.';
+    public $description = 'Adds the NFS On Demand menu item, permissions and page script.';
     /**
      * Active.
      *
@@ -64,6 +64,7 @@ class NfsOnDemandMenu extends \FOG\Base\Hook
         $this->registerInstalled([
             ['MAIN_MENU_DATA', 'menuData'],
             ['PERMISSION_REGISTRY_DATA', 'permData'],
+            ['PAGE_JS_FILES', 'pageJs'],
         ]);
     }
 
@@ -94,5 +95,27 @@ class NfsOnDemandMenu extends \FOG\Base\Hook
         $arguments['registry'][$this->node] = [
             'view', 'create', 'edit', 'delete',
         ];
+    }
+
+    /**
+     * Adds the plugin's script (js/nfsondemand.js) to its own pages.
+     *
+     * FOG 1.8 cancels the native submit of every form, so without this
+     * script the plugin's buttons post nothing.
+     *
+     * @param array $arguments the hook payload carrying the 'files' list
+     *
+     * @return void
+     */
+    public function pageJs($arguments)
+    {
+        global $node;
+        if ($node !== $this->node) {
+            return;
+        }
+        $root = method_exists('FOG\Items\Plugin', 'bundledWebRoot')
+            ? \FOG\Items\Plugin::bundledWebRoot()
+            : '../lib/plugins/';
+        $arguments['files'][] = $root . $this->node . '/js/nfsondemand.js';
     }
 }

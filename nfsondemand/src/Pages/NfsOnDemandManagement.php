@@ -169,7 +169,7 @@ class NfsOnDemandManagement extends \FOG\Base\FOGPage
         string $class = '',
         string $extra = ''
     ): string {
-        return '<form method="post" action="' . self::h(self::url($sub)) . '"'
+        return '<form method="post" data-nfsod action="' . self::h(self::url($sub)) . '"'
             . ($class !== '' ? ' class="' . self::h($class) . '"' : '')
             . ($extra !== '' ? ' ' . $extra : '') . '>'
             . '<input type="hidden" name="_csrf" value="' . self::h(\FOG\Auth\CSRF::token()) . '">'
@@ -199,8 +199,10 @@ class NfsOnDemandManagement extends \FOG\Base\FOGPage
         string $return = 'index',
         array $q = []
     ): string {
+        // Asked by js/nfsondemand.js: an onsubmit confirm cannot be told
+        // apart from FOG's own block of every form's submit.
         $extra = $confirm !== ''
-            ? 'onsubmit="return confirm(' . self::h(json_encode($confirm)) . ');"'
+            ? 'data-nfsod-confirm="' . self::h($confirm) . '"'
             : '';
         $html = self::form($sub, $return, $q, 'd-inline', $extra);
         foreach ($fields as $k => $v) {
@@ -1560,7 +1562,7 @@ class NfsOnDemandManagement extends \FOG\Base\FOGPage
         $targets = Store::targets();
         $filter = (int)self::query('target');
         $events = Helper::events(300, $filter > 0 ? $filter : null);
-        $html = '<form method="get" action="../management/index.php" class="d-flex gap-2 mb-3">'
+        $html = '<form method="get" data-nfsod action="../management/index.php" class="d-flex gap-2 mb-3">'
             . '<input type="hidden" name="node" value="nfsondemand"><input type="hidden" name="sub" value="events">'
             . '<select class="form-select form-select-sm w-auto" name="target"><option value="0">' . self::t('events.all') . '</option>';
         foreach ($targets as $id => $t) {

@@ -149,7 +149,7 @@ if [ "$COPY_PLUGIN" -eq 1 ]; then
         if [ "$(readlink -f "$PLUGIN_DIR")" != "$(readlink -f "$FOG_PLUGINS/nfsondemand" 2>/dev/null || true)" ]; then
             rm -rf "$FOG_PLUGINS/nfsondemand.new"
             mkdir "$FOG_PLUGINS/nfsondemand.new"
-            cp -r "$PLUGIN_DIR/config" "$PLUGIN_DIR/src" "$PLUGIN_DIR/lang" "$PLUGIN_DIR/guide" "$PLUGIN_DIR/server" "$FOG_PLUGINS/nfsondemand.new/"
+            cp -r "$PLUGIN_DIR/config" "$PLUGIN_DIR/src" "$PLUGIN_DIR/lang" "$PLUGIN_DIR/guide" "$PLUGIN_DIR/js" "$PLUGIN_DIR/server" "$FOG_PLUGINS/nfsondemand.new/"
             chown -R root:root "$FOG_PLUGINS/nfsondemand.new"
             find "$FOG_PLUGINS/nfsondemand.new" -type d -exec chmod 0755 {} +
             find "$FOG_PLUGINS/nfsondemand.new" -type f -exec chmod 0644 {} +
